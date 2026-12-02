@@ -8,6 +8,8 @@ import static org.jboss.pnc.reqour.common.utils.GitUtils.DEFAULT_REMOTE_NAME;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -23,6 +25,7 @@ import org.jboss.pnc.reqour.common.utils.IOUtils;
 import org.jboss.pnc.reqour.config.Committer;
 import org.jboss.pnc.reqour.config.ConfigUtils;
 import org.jboss.pnc.reqour.model.ProcessContext;
+import org.jboss.pnc.reqour.model.RemoteRefs;
 import org.jboss.pnc.reqour.runtime.UserLogger;
 import org.slf4j.Logger;
 
@@ -38,6 +41,7 @@ public class GitCommands {
 
     public static final String GIT_ATTRIBUTES = ".gitattributes";
     private static final String LFS_PATTERN = "lfs";
+    private static final int FETCH_TAG_REFS_BATCH_SIZE = 200;
 
     @Inject
     ConfigUtils configUtils;
@@ -355,6 +359,52 @@ public class GitCommands {
                 GitUtils.fetchTags(remote, shallow),
                 processContextBuilder,
                 String.format("Cannot fetch tags from remote '%s'", remote));
+    }
+
+    /**
+     * Take a snapshot of the remote's tags and branches with {@code git ls-remote}. Only names and SHAs are
+     * transferred. The (possibly long) listing is not echoed to the process consumers.
+     *
+     * @throws GitException if {@code git ls-remote} fails, so that callers never mistake a failure for an empty
+     *         remote
+     */
+    public RemoteRefs listRemoteRefs(String remote, ProcessContext.Builder processContextBuilder) {
+        List<String> lines = new ArrayList<>();
+        ProcessContext processContext = processContextBuilder.build()
+                .toBuilder()
+                .command(GitUtils.lsRemoteTagsAndHeads(remote))
+                .stdoutConsumer(lines::add)
+                .build();
+        if (processExecutor.execute(processContext) != 0) {
+            throw new GitException(String.format("Cannot list tags and branches of remote '%s'", remote));
+        }
+        return RemoteRefs.parse(lines);
+    }
+
+    /**
+     * Fetch exactly the given tags (see {@link GitUtils#fetchTagRefs(String, java.util.Collection, boolean)}). Does
+     * nothing if there are no tags. Large sets are fetched in batches to stay well below command-line length limits.
+     */
+    public void fetchTagRefs(
+            String remote,
+            Collection<String> tags,
+            boolean shallow,
+            ProcessContext.Builder processContextBuilder) {
+        List<String> remaining = new ArrayList<>(tags);
+        for (int from = 0; from < remaining.size(); from += FETCH_TAG_REFS_BATCH_SIZE) {
+            List<String> batch = remaining.subList(from, Math.min(from + FETCH_TAG_REFS_BATCH_SIZE, remaining.size()));
+            executeGitCommand(
+                    GitUtils.fetchTagRefs(remote, batch, shallow),
+                    processContextBuilder,
+                    String.format("Cannot fetch tags %s from remote '%s'", batch, remote));
+        }
+    }
+
+    /**
+     * Whether the repository in the working directory is a shallow clone.
+     */
+    public boolean isShallowRepository(Path workdir) {
+        return Files.exists(workdir.resolve(".git").resolve("shallow"));
     }
 
     public String writeTree(ProcessContext.Builder processContextBuilder) {

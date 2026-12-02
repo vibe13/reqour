@@ -33,4 +33,26 @@ class GitUtilsTest {
                 "update",
                 "--init");
     }
+
+    @Test
+    void fetchTagRefs_shallow_fetchesOnlyTheGivenTagsWithoutBranches() {
+        // --no-tags plus explicit, non-forced refspecs: no default refs/heads/* refspec, no tag auto-following, and
+        // an existing local tag is never overwritten
+        List<String> command = GitUtils.fetchTagRefs("origin", List.of("1.0", "1.0-abcdef12"), true);
+
+        assertThat(command).containsExactly(
+                "git",
+                "fetch",
+                "--no-tags",
+                "--depth=1",
+                "origin",
+                "refs/tags/1.0:refs/tags/1.0",
+                "refs/tags/1.0-abcdef12:refs/tags/1.0-abcdef12");
+    }
+
+    @Test
+    void fetchTagRefs_notShallow_doesNotAddDepth() {
+        // a full clone (sync path) must not be converted into a shallow one
+        assertThat(GitUtils.fetchTagRefs("origin", List.of("1.0"), false)).doesNotContain("--depth=1");
+    }
 }

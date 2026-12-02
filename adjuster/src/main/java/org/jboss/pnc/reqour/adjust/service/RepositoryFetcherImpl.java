@@ -58,6 +58,9 @@ public class RepositoryFetcherImpl implements RepositoryFetcher {
     GitCloneService gitCloneService;
 
     @Inject
+    NarrowTagFetcher narrowTagFetcher;
+
+    @Inject
     GitLabApiService gitlabApiService;
 
     @Inject
@@ -79,7 +82,8 @@ public class RepositoryFetcherImpl implements RepositoryFetcher {
             shallowCloneWithTags(
                     URLUtils.addUsernameToUrl(adjustRequest.getInternalUrl().getReadwriteUrl(), gitUsername),
                     adjustRequest.getRef(),
-                    workdir);
+                    workdir,
+                    narrowTagFetcher.isEnabled());
             gitCommands.setupGitLfsIfPresent(
                     ProcessContext.withWorkdirAndConsumers(workdir, userLogger::info, userLogger::warn));
             isRefInternal = true;
@@ -196,15 +200,15 @@ public class RepositoryFetcherImpl implements RepositoryFetcher {
             }
         }
 
-        // At this point the target repository might have the ref we want to sync, but the local repository might not
-        // have all the tags from the target repository. We need to sync tags because we use it to know if we have
-        // tags with existing changes or if we need to create tags of format <version>-<sha> if existing tag with name
-        // <version> exists after manipulator's changes
-        gitCommands.fetchTags(DEFAULT_REMOTE_NAME, false, processContextBuilder);
+        if (narrowTagFetcher.isEnabled()) {
+            narrowTagFetcher.fetchTagsPointingAtHead(workdir);
+        } else {
+            gitCommands.fetchTags(DEFAULT_REMOTE_NAME, false, processContextBuilder);
+        }
         return isRefInternal;
     }
 
-    private void shallowCloneWithTags(String url, String ref, Path workdir) {
+    private void shallowCloneWithTags(String url, String ref, Path workdir, boolean narrowTagFetch) {
         ProcessContext.Builder processContextBuilder = ProcessContext
                 .withWorkdirAndConsumers(workdir, userLogger::info, userLogger::warn);
 
@@ -212,7 +216,11 @@ public class RepositoryFetcherImpl implements RepositoryFetcher {
         gitCommands.addRemote(DEFAULT_REMOTE_NAME, url, processContextBuilder);
         gitCommands.fetchRef(DEFAULT_REMOTE_NAME, ref, true, false, processContextBuilder);
         gitCommands.checkout(FETCH_HEAD, false, processContextBuilder);
-        gitCommands.fetchTags(DEFAULT_REMOTE_NAME, true, processContextBuilder);
+        if (narrowTagFetch) {
+            narrowTagFetcher.fetchTagsPointingAtHead(workdir);
+        } else {
+            gitCommands.fetchTags(DEFAULT_REMOTE_NAME, true, processContextBuilder);
+        }
     }
 
     /**

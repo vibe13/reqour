@@ -7,6 +7,7 @@ package org.jboss.pnc.reqour.adjust.service;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -25,6 +26,7 @@ import org.jboss.pnc.reqour.common.executor.process.ProcessExecutor;
 import org.jboss.pnc.reqour.common.utils.GitUtils;
 import org.jboss.pnc.reqour.common.utils.IOUtils;
 import org.jboss.pnc.reqour.model.ProcessContext;
+import org.jboss.pnc.reqour.model.RemoteRefs;
 import org.jboss.pnc.reqour.runtime.UserLogger;
 import org.slf4j.Logger;
 
@@ -44,6 +46,9 @@ public class AdjustmentPusherImpl implements AdjustmentPusher {
     GitCommands gitCommands;
 
     @Inject
+    NarrowTagFetcher narrowTagFetcher;
+
+    @Inject
     @UserLogger
     Logger userLogger;
 
@@ -55,21 +60,42 @@ public class AdjustmentPusherImpl implements AdjustmentPusher {
             ManipulatorResult manipulatorResult,
             boolean noAlignmentChangesAllowed) {
         userLogger.info("Pushing aligned changes");
+        String executionRootVersion = manipulatorResult.getVersioningState() == null ? null
+                : manipulatorResult.getVersioningState().getExecutionRootVersion();
+
+        // With narrow tag fetch only the tags pointing at HEAD were fetched while cloning. Take a fresh snapshot of the
+        // remote and fetch the tags named after the aligned version, which are the candidates for tag re-use.
+        // Name collisions and branch existence are then checked against the snapshot instead of local refs.
+        final RemoteRefs remoteRefs;
+        if (narrowTagFetcher.isEnabled()) {
+            remoteRefs = narrowTagFetcher.snapshot(workdir);
+            Set<String> candidates = remoteRefs.tagsNamedAfter(executionRootVersion);
+            userLogger.info(
+                    "Narrow tag fetch: {} candidate tag(s) named after '{}': {}",
+                    candidates.size(),
+                    executionRootVersion,
+                    candidates);
+            narrowTagFetcher.fetchMissingTags(workdir, candidates);
+        } else {
+            remoteRefs = null;
+        }
+
         prepareSearchingBranch(workdir);
         String tagName = findTag(workdir);
         if (tagName == null) {
             log.debug("No existing commit/tag with changes to commit is present. Creating new commit/tag");
             tagName = createTag(
                     workdir,
-                    manipulatorResult.getVersioningState().getExecutionRootVersion(),
+                    executionRootVersion,
                     getTagMessage(adjustRequest.getRef(), adjustRequest.getBuildType()),
-                    noAlignmentChangesAllowed);
+                    noAlignmentChangesAllowed,
+                    remoteRefs);
         }
         userLogger.info("Tag name is '{}'", tagName);
 
         pushTag(workdir, tagName);
         String taggedCommitId = getCommitOfTag(workdir, tagName);
-        createBranchForTaggedCommit(workdir, tagName, taggedCommitId);
+        createBranchForTaggedCommit(workdir, tagName, taggedCommitId, remoteRefs);
 
         return new AdjustmentPushResult(taggedCommitId, tagName);
     }
@@ -132,14 +158,15 @@ public class AdjustmentPusherImpl implements AdjustmentPusher {
             Path workdir,
             String alignmentRootVersion,
             String tagMessage,
-            boolean noAlignmentChangesAllowed) {
+            boolean noAlignmentChangesAllowed,
+            RemoteRefs remoteRefs) {
         ProcessContext.Builder processContextBuilder = ProcessContext
                 .withWorkdirAndConsumers(workdir, userLogger::info, userLogger::warn);
 
         String commitId = tryCommitChanges(processContextBuilder, noAlignmentChangesAllowed);
 
         log.debug("Going to create a new tag for commit: {}", commitId);
-        String tagName = computeTagName(processContextBuilder, alignmentRootVersion, commitId);
+        String tagName = computeTagName(processContextBuilder, alignmentRootVersion, commitId, remoteRefs);
         log.debug("The commit is going to be tagged as '{}'", tagName);
 
         tryTagHead(processContextBuilder, tagName, tagMessage, noAlignmentChangesAllowed);
@@ -169,12 +196,54 @@ public class AdjustmentPusherImpl implements AdjustmentPusher {
     private String computeTagName(
             ProcessContext.Builder processContextBuilder,
             String alignmentRootVersion,
-            String commitId) {
+            String commitId,
+            RemoteRefs remoteRefs) {
         String tagName = (alignmentRootVersion != null) ? alignmentRootVersion : String.format("reqour-%s", commitId);
-        if (gitCommands.doesTagExistLocally(tagName, processContextBuilder)) {
-            return adjustTagName(tagName, commitId);
+        if (isTagTaken(tagName, processContextBuilder, remoteRefs)) {
+            String adjustedTagName = adjustTagName(tagName, commitId);
+            if (remoteRefs != null) {
+                ensureRemoteTagCanBeUsedFor(adjustedTagName, commitId, remoteRefs, processContextBuilder);
+            }
+            return adjustedTagName;
         }
         return tagName;
+    }
+
+    /**
+     * A tag name is taken if the tag exists locally or, with narrow tag fetch (non-null {@code remoteRefs}), at the
+     * remote, because not every remote tag has been fetched.
+     */
+    private boolean isTagTaken(
+            String tagName,
+            ProcessContext.Builder processContextBuilder,
+            RemoteRefs remoteRefs) {
+        return gitCommands.doesTagExistLocally(tagName, processContextBuilder)
+                || (remoteRefs != null && remoteRefs.hasTag(tagName));
+    }
+
+    /**
+     * With narrow tag fetch, the adjusted tag name {@code <name>-<sha8>} may exist at the remote without being fetched.
+     * If it points at the commit being tagged, fetch it so that it is re-used (and the push is a no-op); if it points
+     * at another commit, fail clearly instead of failing on the push of a clashing tag.
+     */
+    private void ensureRemoteTagCanBeUsedFor(
+            String tagName,
+            String commitId,
+            RemoteRefs remoteRefs,
+            ProcessContext.Builder processContextBuilder) {
+        Optional<String> remoteCommit = remoteRefs.commitOfTag(tagName);
+        if (remoteCommit.isEmpty() || gitCommands.doesTagExistLocally(tagName, processContextBuilder)) {
+            return;
+        }
+        if (!remoteCommit.get().equals(commitId)) {
+            throw new GitException(
+                    String.format(
+                            "Tag '%s' already exists in the downstream repository and points at commit %s, not at %s",
+                            tagName,
+                            remoteCommit.get(),
+                            commitId));
+        }
+        narrowTagFetcher.fetchMissingTags(workdir, Set.of(tagName));
     }
 
     private void tryTagHead(
@@ -209,12 +278,14 @@ public class AdjustmentPusherImpl implements AdjustmentPusher {
         return String.format("%s-%s", tagName, commitId.substring(0, 8));
     }
 
-    private void createBranchForTaggedCommit(Path workdir, String tagName, String commitId) {
+    private void createBranchForTaggedCommit(Path workdir, String tagName, String commitId, RemoteRefs remoteRefs) {
         ProcessContext.Builder processContextBuilder = ProcessContext
                 .withWorkdirAndConsumers(workdir, userLogger::info, userLogger::warn);
         String branchName = "branch-reqour-" + tagName + "-" + commitId;
 
-        boolean doesBranchAlreadyExist = gitCommands.doesBranchExistAtRemote(branchName, processContextBuilder);
+        // with narrow tag fetch, the remote-tracking branches are not fetched, so ask the remote snapshot instead
+        boolean doesBranchAlreadyExist = remoteRefs != null ? remoteRefs.hasBranch(branchName)
+                : gitCommands.doesBranchExistAtRemote(branchName, processContextBuilder);
         if (doesBranchAlreadyExist) {
             userLogger.debug("Branch '{}' already exists, skipping the creation", branchName);
             // In case the branch already exists, nothing to do (we're assuming that this means the commit is already in

@@ -35,4 +35,6 @@ public interface AlignmentConfig {
     Map<String, BuildCategoryConfig> buildCategories();
 
     boolean validate();
+
+    NarrowTagFetchConfig narrowTagFetch();
 }

@@ -5,6 +5,7 @@
 package org.jboss.pnc.reqour.common.utils;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 import org.jboss.pnc.reqour.common.exceptions.GitException;
@@ -232,6 +233,37 @@ public class GitUtils {
         List<String> command = new ArrayList<>(List.of("git", "fetch", remote, "--tags"));
         if (shallow) {
             command.add("--depth=1");
+        }
+        return command;
+    }
+
+    /**
+     * List the tags and branches of the remote (names and SHAs only, no objects are downloaded).
+     */
+    public static List<String> lsRemoteTagsAndHeads(String remote) {
+        return List.of("git", "ls-remote", "--tags", "--heads", remote);
+    }
+
+    /**
+     * Fetch exactly the given tags from the remote. <br/>
+     * <br/>
+     * Explicit refspecs together with {@code --no-tags} make sure that neither the remote's default
+     * {@code refs/heads/*} refspec nor tag auto-following brings in any other ref. The refspecs are not forced
+     * ({@code +}), so an existing local tag is never overwritten.
+     *
+     * @param remote remote to fetch from
+     * @param tags tag names (without {@code refs/tags/})
+     * @param shallow whether to fetch with {@code --depth=1}; must be {@code false} in a full clone, otherwise the
+     *        clone is converted into a shallow one
+     */
+    public static List<String> fetchTagRefs(String remote, Collection<String> tags, boolean shallow) {
+        List<String> command = new ArrayList<>(List.of("git", "fetch", "--no-tags"));
+        if (shallow) {
+            command.add("--depth=1");
+        }
+        command.add(remote);
+        for (String tag : tags) {
+            command.add(String.format("refs/tags/%1$s:refs/tags/%1$s", tag));
         }
         return command;
     }
